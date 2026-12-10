@@ -54,15 +54,15 @@ docker compose up --build
 ## Using the Streamlit app
 
 1. **Open** http://localhost:8501 in your browser.
-2. **Connect to MongoDB** — enter your MongoDB URI in the sidebar and click **Connect**. The app calls the MCP server's `connect` tool; your URI is held only in server memory for the session.
-3. **Configure AI** — choose OpenAI-compatible or Anthropic, enter the base URL (for OpenAI-compatible), model name, and API key. The key is held for this browser session only and is never persisted.
+2. **Connect to MongoDB** — enter your MongoDB URI in the sidebar and click **Connect**. The app calls the MCP server's `connect` tool but does not save the URI to disk. Enter it again in a new browser session.
+3. **Configure AI** — choose OpenAI-compatible or Anthropic, enter the base URL (for OpenAI-compatible), model name, and API key. Streamlit keeps the key in memory for the current browser session and does not save it in the app's settings file. Enter it again in a new session.
 4. **Chat** — type any question about your data, e.g.:
    - *"List all databases and their collections."*
    - *"How many documents are in the orders collection?"*
    - *"Find the top 5 customers by total order value."*
    - *"Insert a test document into mydb.test_col"* (triggers confirm dialog)
 5. **Confirm writes** — for any insert/update/delete/admin operation, the UI presents a confirmation dialog showing the exact operation before it runs.
-6. **Operation log** — every executed MCP tool call is recorded in the sidebar log.
+6. **Operation log** — the sidebar records tool names and timestamps, not arguments or results.
 
 ---
 
@@ -205,10 +205,10 @@ The confirmation gate is enforced at the server level — any MCP client (Stream
 ### MCP server stack
 
 ```bash
-# Stop and keep the settings volume (reconnect later without re-entering credentials)
+# Stop and keep non-credential preferences and operation metadata
 docker compose down
 
-# Stop + delete the settings volume (full reset)
+# Stop and delete the current Streamlit preferences volume
 docker compose down -v
 
 # Also remove the built images
@@ -216,6 +216,12 @@ docker rmi mongodb-mcp-server:latest mongodb-mcp-streamlit:latest
 ```
 
 ---
+
+### Upgrading from the old Streamlit settings volume
+
+Rebuild and recreate the Streamlit service with `docker compose up -d --build streamlit-app`. The new setup mounts a fresh preferences volume outside the app directory. Re-enter your settings and credentials; it does not import the old settings or operation log.
+
+The old `mongodb-mcp-server_streamlit-settings` volume is no longer mounted, but upgrading does not delete it. It may still contain credentials and query data. Review your backup and retention needs before removing it, and assess whether any saved credentials need rotation if the old volume or a backup was accessible to others.
 
 ### Test MongoDB container
 
@@ -247,7 +253,7 @@ docker volume rm mongo-data mongo-config
 >
 > | Volume | Contains |
 > |---|---|
-> | `mongodb-mcp-server_streamlit-settings` | Streamlit settings JSON (credentials, op log) |
+> | `mongodb-mcp-server_streamlit-preferences` | Provider, base URL, model, and operation metadata |
 > | `mongo-data` | MongoDB data files |
 > | `mongo-config` | Replica set config (empty for standalone) |
 
