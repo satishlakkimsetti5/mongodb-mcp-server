@@ -23,7 +23,7 @@ services:
     container_name: mongodb-mcp-streamlit
     environment:
       MCP_SERVER_URL: http://mcp-server:8000
-      SETTINGS_FILE: /app/.mcp_settings.json
+      SETTINGS_FILE: /data/settings.json
     ports:
       - "8501:8501"
     depends_on:
@@ -32,11 +32,11 @@ services:
     networks:
       - mcp-net
     volumes:
-      - streamlit-settings:/app
+      - streamlit-preferences:/data
 
 networks:
   mcp-net:
     driver: bridge
 
 volumes:
-  streamlit-settings:
+  streamlit-preferences:

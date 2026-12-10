@@ -28,20 +28,34 @@ WRITE_TOOLS = {
 }
 
 MCP_SERVER_URL = os.environ.get("MCP_SERVER_URL", "http://mcp-server:8000")
-SETTINGS_FILE = os.environ.get("SETTINGS_FILE", "/app/.mcp_settings.json")
+SETTINGS_FILE = os.environ.get(
+    "SETTINGS_FILE", os.path.expanduser("~/.mongodb-mcp-streamlit-settings.json"),
+)
 
 # ---------------------------------------------------------------------------
 # Settings persistence (file-based)
 # ---------------------------------------------------------------------------
 
-_PERSIST_KEYS = ["mongo_uri", "ai_provider", "ai_base_url", "ai_api_key", "ai_model"]
+_PERSIST_KEYS = ("ai_provider", "ai_base_url", "ai_model")
 MAX_LOG_ENTRIES = 200
+
+
+def _operation_metadata(entries) -> list:
+    if not isinstance(entries, list):
+        return []
+    return [
+        {"time": entry["time"], "tool": entry["tool"]}
+        for entry in entries[-MAX_LOG_ENTRIES:]
+        if isinstance(entry, dict) and entry.keys() == {"time", "tool"}
+        and all(isinstance(entry[key], str) for key in ("time", "tool"))
+    ]
 
 
 def _load_settings() -> dict:
     try:
         with open(SETTINGS_FILE) as f:
-            return json.load(f)
+            saved = json.load(f)
+            return saved if isinstance(saved, dict) else {}
     except Exception:
         return {}
 
@@ -49,7 +63,7 @@ def _load_settings() -> dict:
 def _save_settings() -> None:
     try:
         data = {k: st.session_state.get(k, "") for k in _PERSIST_KEYS}
-        data["op_log"] = st.session_state.get("op_log", [])[-MAX_LOG_ENTRIES:]
+        data["op_log"] = _operation_metadata(st.session_state.get("op_log", []))
         with open(SETTINGS_FILE, "w") as f:
             json.dump(data, f)
     except Exception:
@@ -60,16 +74,16 @@ def init_state():
     if "initialized" not in st.session_state:
         saved = _load_settings()
         st.session_state["initialized"] = True
-        st.session_state["op_log"] = saved.get("op_log", [])
+        st.session_state["op_log"] = _operation_metadata(saved.get("op_log"))
         st.session_state.setdefault("messages", [])
         st.session_state.setdefault("mcp_session_id", str(uuid.uuid4()))
         st.session_state.setdefault("mongo_connected", False)
         st.session_state.setdefault("pending_confirm", None)
         st.session_state.setdefault("confirm_result", None)
-        st.session_state["mongo_uri"] = saved.get("mongo_uri", "")
+        st.session_state.setdefault("mongo_uri", "")
         st.session_state["ai_provider"] = saved.get("ai_provider", "openai") or "openai"
         st.session_state["ai_base_url"] = saved.get("ai_base_url", "https://api.openai.com/v1") or "https://api.openai.com/v1"
-        st.session_state["ai_api_key"] = saved.get("ai_api_key", "")
+        st.session_state.setdefault("ai_api_key", "")
         st.session_state["ai_model"] = saved.get("ai_model", "gpt-4o") or "gpt-4o"
 
 init_state()
@@ -165,8 +179,6 @@ def mcp_call(tool: str, args: dict) -> str:
     st.session_state["op_log"].append({
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "tool": tool,
-        "args": args,
-        "result": result_str[:500],
     })
     _save_settings()
     return result_str
@@ -455,7 +467,6 @@ with st.sidebar:
             else:
                 st.session_state["mongo_uri"] = uri_input
                 st.session_state["mongo_connected"] = True
-                _save_settings()
                 st.success("Connected!")
         except Exception as e:
             st.error(str(e))
@@ -490,9 +501,7 @@ with st.sidebar:
 
     st.session_state["ai_model"] = model
 
-    key_input = st.text_input("API Key", type="password", value=st.session_state["ai_api_key"])
-    if key_input:
-        st.session_state["ai_api_key"] = key_input
+    st.text_input("API Key", type="password", key="ai_api_key")
 
     if st.button("Save AI Settings"):
         _save_settings()
@@ -509,8 +518,7 @@ with st.sidebar:
     st.subheader("Operation Log")
     if st.session_state["op_log"]:
         for entry in reversed(st.session_state["op_log"][-10:]):
-            with st.expander(f"{entry['time']} — {entry['tool']}"):
-                st.json({"args": entry["args"], "result": entry["result"]})
+            st.text(f"{entry['time']} — {entry['tool']}")
     else:
         st.caption("No operations yet.")
 
