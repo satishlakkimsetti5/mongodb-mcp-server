@@ -5,7 +5,7 @@
 A fully containerized system consisting of:
 
 1. **MCP Server** — a standalone, reusable MongoDB MCP server that exposes MongoDB operations as [Model Context Protocol](https://modelcontextprotocol.io/) tools over HTTP/SSE and stdio.
-2. **Streamlit App** — an AI-powered chat client that connects to the MCP server and lets you query/modify MongoDB in natural language.
+2. **Streamlit App** — an AI-powered chat client that connects to the MCP server and lets you query MongoDB in natural language.
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -46,46 +46,36 @@ cd mongodb-mcp-server
 docker compose up --build
 ```
 
-- **Streamlit UI:** http://localhost:8501  
-- **MCP Server API:** http://localhost:8000
+- **Streamlit UI:** http://127.0.0.1:8501
+- **MCP Server API:** internal to the Compose network; port 8000 is not published.
 
 ---
 
 ## Using the Streamlit app
 
-1. **Open** http://localhost:8501 in your browser.
+1. **Open** http://127.0.0.1:8501 in your browser.
 2. **Connect to MongoDB** — enter your MongoDB URI in the sidebar and click **Connect**. The app calls the MCP server's `connect` tool but does not save the URI to disk. Enter it again in a new browser session.
 3. **Configure AI** — choose OpenAI-compatible or Anthropic, enter the base URL (for OpenAI-compatible), model name, and API key. Streamlit keeps the key in memory for the current browser session and does not save it in the app's settings file. Enter it again in a new session.
 4. **Chat** — type any question about your data, e.g.:
    - *"List all databases and their collections."*
    - *"How many documents are in the orders collection?"*
    - *"Find the top 5 customers by total order value."*
-   - *"Insert a test document into mydb.test_col"* (triggers confirm dialog)
-5. **Confirm writes** — for any insert/update/delete/admin operation, the UI presents a confirmation dialog showing the exact operation before it runs.
-6. **Operation log** — the sidebar records tool names and timestamps, not arguments or results.
+5. **Operation log** — the sidebar records tool names and timestamps, not arguments or results.
 
 ---
 
 ## Testing with a local MongoDB container
 
-Spin up a standalone MongoDB container on the same machine (separate from the compose stack):
+After starting Compose, put a disposable MongoDB on its Docker network without publishing a database port. These example passwords are for synthetic demo data only.
 
 ```bash
 docker run -d \
   --name test-mongo \
-  -p 27017:27017 \
+  --network mongodb-mcp-server_mcp-net \
   -e MONGO_INITDB_ROOT_USERNAME=admin \
   -e MONGO_INITDB_ROOT_PASSWORD=secret \
   mongo:7
 ```
-
-**Connection URI for the Streamlit app:**
-
-```
-mongodb://admin:secret@host.docker.internal:27017/
-```
-
-> `host.docker.internal` resolves to your host machine from inside Docker containers (works on Docker Desktop for Mac/Windows). On Linux, use your machine's IP address or add `--network host` to the compose services.
 
 **Load some sample data:**
 
@@ -104,6 +94,11 @@ docker exec -it test-mongo mongosh \
       {product: "Gadget", qty: 1, total: 49.99, customer: "bob"},
       {product: "Widget", qty: 10, total: 99.90, customer: "alice"}
     ]);
+    db.createUser({
+      user: "shop-reader",
+      pwd: "demo-read-only",
+      roles: [{role: "read", db: "shop"}]
+    });
     print("Done.");
   '
 ```
@@ -114,7 +109,7 @@ docker exec -it test-mongo mongosh \
 
 ### Read operations
 
-1. Connect with `mongodb://admin:secret@host.docker.internal:27017/`
+1. In Streamlit, connect with `mongodb://shop-reader:demo-read-only@test-mongo:27017/shop?authSource=shop`. The demo admin account is only for seeding data.
 2. Chat: *"What databases and collections exist?"*  
    → AI calls `list_databases`, then `list_collections` for each DB.
 3. Chat: *"Show me the schema of the shop.products collection."*  
@@ -124,15 +119,9 @@ docker exec -it test-mongo mongosh \
 5. Chat: *"Count orders and total revenue by customer."*  
    → AI calls `aggregate` with a `$group` pipeline.
 
-### Write/admin operations (confirm gate)
+### Read-only behavior
 
-6. Chat: *"Insert a new product: Thingamajig, price 14.99, stock 75."*  
-   → AI proposes `insert_one` with `confirmed=false`. Server returns a confirmation-required message. The UI shows a confirm dialog with the operation preview.  
-   → Click **Confirm & Execute** → AI re-calls with `confirmed=true` → document inserted.
-7. Chat: *"Delete all products with stock less than 30."*  
-   → Confirm dialog appears before `delete_many` runs.
-8. Chat: *"Drop the test_col collection."* (if created)  
-   → Confirm dialog before `drop_collection`.
+Write and administration tools are not advertised or executable. Aggregation is limited to supported read stages, including in nested pipelines.
 
 ---
 
@@ -140,23 +129,7 @@ docker exec -it test-mongo mongosh \
 
 The MCP server is a standalone service that any MCP client can use.
 
-### Via HTTP/SSE (recommended for network clients)
-
-Point your MCP client at the SSE endpoint:
-
-```
-SSE URL:      http://localhost:8000/sse
-Messages URL: http://localhost:8000/messages
-```
-
-After connecting, call the `connect` tool with your URI:
-
-```json
-{
-  "name": "connect",
-  "arguments": { "uri": "mongodb://admin:secret@host.docker.internal:27017/" }
-}
-```
+The default Compose stack does not expose a host MCP endpoint. Use local stdio for external clients. The included HTTP/SSE transport is not authenticated; do not expose it to a shared network.
 
 ### Via stdio (Claude Desktop)
 
@@ -183,20 +156,15 @@ MCP_TRANSPORT=stdio python mcp-server/server.py
 
 After Claude Desktop connects, use the `connect` tool in any conversation:
 
-> *"Connect to MongoDB at mongodb://admin:secret@localhost:27017/"*
+> *"Connect to MongoDB at mongodb://shop-reader:demo-read-only@localhost:27017/shop?authSource=shop"*
 
-Claude will call the `connect` tool automatically.
+This example assumes MongoDB is reachable from the host; the private Compose demo does not publish a MongoDB port. Use synthetic credentials in examples and do not paste real secrets into a model conversation.
 
 ---
 
 ## Safety model
 
-| Operation type | Examples | Confirmation |
-|---|---|---|
-| **Read** | `find`, `aggregate`, `count_documents`, `list_databases`, `list_collections`, `inspect_schema`, `get_indexes` | None — executes immediately |
-| **Write / Admin** | `insert_one/many`, `update_one/many`, `delete_one/many`, `create_collection`, `drop_collection`, `create_index`, `drop_index` | **Server-enforced:** must pass `confirmed=true`; Streamlit UI also presents a confirm dialog |
-
-The confirmation gate is enforced at the server level — any MCP client (Streamlit, Claude Desktop, custom) will receive a `confirmation_required` response if it calls a write tool without `confirmed=true`.
+The same read-only policy applies to HTTP/RPC, SSE, and stdio. Connect and disconnect manage the in-memory client; supported queries do not modify the database. Use a database-scoped MongoDB read role as a second layer. This local setup is not intended for shared or production access.
 
 ---
 
@@ -243,7 +211,7 @@ docker volume rm mongo-data mongo-config
 >
 > ```bash
 > docker run -d --name test-mongo \
->   -p 27017:27017 \
+>   --network mongodb-mcp-server_mcp-net \
 >   -e MONGO_INITDB_ROOT_USERNAME=admin \
 >   -e MONGO_INITDB_ROOT_PASSWORD=secret \
 >   -v mongo-data:/data/db \
@@ -264,7 +232,7 @@ docker volume rm mongo-data mongo-config
 | Variable | Service | Default | Description |
 |---|---|---|---|
 | `MCP_TRANSPORT` | mcp-server | `http` | Set to `stdio` for stdio mode |
-| `MCP_HOST` | mcp-server | `0.0.0.0` | Bind address |
+| `MCP_HOST` | mcp-server | `127.0.0.1` | Standalone HTTP bind address; Compose listens on the container network |
 | `MCP_PORT` | mcp-server | `8000` | HTTP port |
 | `MCP_SERVER_URL` | streamlit-app | `http://mcp-server:8000` | MCP server URL (inside Docker network) |
 
