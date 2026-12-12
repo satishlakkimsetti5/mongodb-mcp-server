@@ -4,7 +4,7 @@ MongoDB MCP Streamlit Client
 - Connects to the MCP server over HTTP/SSE
 - Uses AI (OpenAI-compatible or Anthropic) with native tool-calling to translate
   natural language into MongoDB operations via the MCP server
-- Presents confirm dialogs for write/admin operations before they execute
+- Uses the MCP server's read-only tools
 """
 
 import json
@@ -20,12 +20,6 @@ import streamlit as st
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-
-WRITE_TOOLS = {
-    "insert_one", "insert_many", "update_one", "update_many",
-    "delete_one", "delete_many", "create_collection", "drop_collection",
-    "create_index", "drop_index",
-}
 
 MCP_SERVER_URL = os.environ.get("MCP_SERVER_URL", "http://mcp-server:8000")
 SETTINGS_FILE = os.environ.get(
@@ -78,8 +72,6 @@ def init_state():
         st.session_state.setdefault("messages", [])
         st.session_state.setdefault("mcp_session_id", str(uuid.uuid4()))
         st.session_state.setdefault("mongo_connected", False)
-        st.session_state.setdefault("pending_confirm", None)
-        st.session_state.setdefault("confirm_result", None)
         st.session_state.setdefault("mongo_uri", "")
         st.session_state["ai_provider"] = saved.get("ai_provider", "openai") or "openai"
         st.session_state["ai_base_url"] = saved.get("ai_base_url", "https://api.openai.com/v1") or "https://api.openai.com/v1"
@@ -220,10 +212,9 @@ SYSTEM_PROMPT = """You are a helpful MongoDB assistant. You have access to Mongo
 
 The user has already connected to MongoDB. Use the available tools to:
 1. First inspect schema (list_databases, list_collections, inspect_schema) to understand the data structure
-2. Then answer the user's question by querying or modifying the database
+2. Then answer the user's question by querying the database.
 
-For read operations (find, aggregate, count, list_*): execute them directly.
-For write/admin operations (insert_*, update_*, delete_*, create_*, drop_*): always set confirmed=false first and describe what you're about to do. The UI will ask the user to confirm before you retry with confirmed=true.
+This server is read-only. If asked to change the database, explain that writes are unavailable.
 
 Be concise and helpful. Format query results clearly."""
 
@@ -371,48 +362,10 @@ def run_agentic_loop(user_message: str) -> str:
             return final_text
 
         for tc_id, fn_name, fn_args in tool_calls:
-            if fn_name in WRITE_TOOLS and not fn_args.get("confirmed", False):
-                st.session_state["pending_confirm"] = {
-                    "tool": fn_name, "args": fn_args, "call_id": tc_id,
-                    "messages": messages, "tools": tools, "provider": provider,
-                }
-                return f"__PENDING_CONFIRM__{fn_name}"
-
             result = mcp_call(fn_name, fn_args)
             _append_tool_result(messages, provider, tc_id, result)
 
     return "Reached maximum iterations. Please try a more specific question."
-
-
-def resume_after_confirm(confirmed: bool) -> str:
-    pending = st.session_state.get("pending_confirm")
-    if not pending:
-        return "No pending operation."
-
-    messages = pending["messages"]
-    tools = pending["tools"]
-    provider = pending["provider"]
-    fn_name = pending["tool"]
-    fn_args = dict(pending["args"])
-    tc_id = pending["call_id"]
-    st.session_state["pending_confirm"] = None
-
-    if not confirmed:
-        return f"Operation `{fn_name}` was cancelled by the user."
-
-    fn_args["confirmed"] = True
-    result = mcp_call(fn_name, fn_args)
-    _append_tool_result(messages, provider, tc_id, result)
-
-    for _ in range(8):
-        final_text, tool_calls = _agent_step(messages, tools, provider)
-        if final_text is not None:
-            return final_text
-        for tc_i, fn_n, fn_a in tool_calls:
-            res = mcp_call(fn_n, fn_a)
-            _append_tool_result(messages, provider, tc_i, res)
-
-    return "Done."
 
 
 # ---------------------------------------------------------------------------
@@ -545,30 +498,7 @@ if not st.session_state["mongo_connected"]:
 for msg in st.session_state["messages"]:
     with st.chat_message(msg["role"]):
         content = msg["content"]
-        if isinstance(content, str) and content.startswith("__PENDING_CONFIRM__"):
-            st.warning("Waiting for confirmation...")
-        else:
-            st.markdown(content if isinstance(content, str) else str(content))
-
-# Pending confirmation dialog
-if st.session_state.get("pending_confirm"):
-    pending = st.session_state["pending_confirm"]
-    st.warning(
-        f"**Confirmation required** — `{pending['tool']}` is a write/admin operation.\n\n"
-        f"**Arguments:**\n```json\n{json.dumps({k: v for k, v in pending['args'].items() if k != 'confirmed'}, indent=2)}\n```"
-    )
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("Confirm & Execute", type="primary"):
-            with st.spinner("Executing..."):
-                reply = resume_after_confirm(True)
-            st.session_state["messages"].append({"role": "assistant", "content": reply})
-            st.rerun()
-    with col2:
-        if st.button("Cancel"):
-            reply = resume_after_confirm(False)
-            st.session_state["messages"].append({"role": "assistant", "content": reply})
-            st.rerun()
+        st.markdown(content if isinstance(content, str) else str(content))
 
 # Chat input
 if prompt := st.chat_input("Ask anything about your MongoDB data..."):
@@ -584,13 +514,8 @@ if prompt := st.chat_input("Ask anything about your MongoDB data..."):
             with st.spinner("Thinking..."):
                 try:
                     reply = run_agentic_loop(prompt)
-                    if reply.startswith("__PENDING_CONFIRM__"):
-                        tool_name = reply.replace("__PENDING_CONFIRM__", "")
-                        display = f"I'd like to run `{tool_name}`. Please confirm in the dialog above."
-                    else:
-                        display = reply
-                    st.markdown(display)
-                    st.session_state["messages"].append({"role": "assistant", "content": display})
+                    st.markdown(reply)
+                    st.session_state["messages"].append({"role": "assistant", "content": reply})
                 except Exception as e:
                     err = f"Error: {e}"
                     st.error(err)

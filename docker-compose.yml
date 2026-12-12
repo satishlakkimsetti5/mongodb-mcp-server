@@ -10,8 +10,6 @@ services:
       MCP_TRANSPORT: http
       MCP_HOST: "0.0.0.0"
       MCP_PORT: "8000"
-    ports:
-      - "8000:8000"
     restart: unless-stopped
     networks:
       - mcp-net
@@ -25,7 +23,7 @@ services:
       MCP_SERVER_URL: http://mcp-server:8000
       SETTINGS_FILE: /data/settings.json
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     depends_on:
       - mcp-server
     restart: unless-stopped

@@ -7,7 +7,7 @@ Exposes MongoDB operations as MCP tools over:
 - stdio (for Claude Desktop and other stdio MCP clients)
 
 Per-session connection model: each client identifies itself via a session_id.
-Write/admin tools require confirmed=true to execute (server-enforced).
+Database operations are read-only across all transports.
 """
 
 import asyncio
@@ -176,162 +176,37 @@ TOOLS = [
             "required": ["database", "collection"],
         },
     },
-    # ── Write / admin operations (confirmed=true required) ───────────────────
-    {
-        "name": "insert_one",
-        "description": "Insert a single document. REQUIRES confirmed=true to execute.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "database": {"type": "string"},
-                "collection": {"type": "string"},
-                "document": {"type": "object"},
-                "confirmed": {"type": "boolean", "default": False},
-            },
-            "required": ["database", "collection", "document"],
-        },
-    },
-    {
-        "name": "insert_many",
-        "description": "Insert multiple documents. REQUIRES confirmed=true.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "database": {"type": "string"},
-                "collection": {"type": "string"},
-                "documents": {"type": "array", "items": {"type": "object"}},
-                "confirmed": {"type": "boolean", "default": False},
-            },
-            "required": ["database", "collection", "documents"],
-        },
-    },
-    {
-        "name": "update_one",
-        "description": "Update the first matching document. REQUIRES confirmed=true.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "database": {"type": "string"},
-                "collection": {"type": "string"},
-                "filter": {"type": "object"},
-                "update": {"type": "object"},
-                "upsert": {"type": "boolean", "default": False},
-                "confirmed": {"type": "boolean", "default": False},
-            },
-            "required": ["database", "collection", "filter", "update"],
-        },
-    },
-    {
-        "name": "update_many",
-        "description": "Update all matching documents. REQUIRES confirmed=true.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "database": {"type": "string"},
-                "collection": {"type": "string"},
-                "filter": {"type": "object"},
-                "update": {"type": "object"},
-                "upsert": {"type": "boolean", "default": False},
-                "confirmed": {"type": "boolean", "default": False},
-            },
-            "required": ["database", "collection", "filter", "update"],
-        },
-    },
-    {
-        "name": "delete_one",
-        "description": "Delete the first matching document. REQUIRES confirmed=true.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "database": {"type": "string"},
-                "collection": {"type": "string"},
-                "filter": {"type": "object"},
-                "confirmed": {"type": "boolean", "default": False},
-            },
-            "required": ["database", "collection", "filter"],
-        },
-    },
-    {
-        "name": "delete_many",
-        "description": "Delete all matching documents. REQUIRES confirmed=true.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "database": {"type": "string"},
-                "collection": {"type": "string"},
-                "filter": {"type": "object"},
-                "confirmed": {"type": "boolean", "default": False},
-            },
-            "required": ["database", "collection", "filter"],
-        },
-    },
-    {
-        "name": "create_collection",
-        "description": "Create a new collection. REQUIRES confirmed=true.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "database": {"type": "string"},
-                "collection": {"type": "string"},
-                "confirmed": {"type": "boolean", "default": False},
-            },
-            "required": ["database", "collection"],
-        },
-    },
-    {
-        "name": "drop_collection",
-        "description": "Drop (permanently delete) a collection. REQUIRES confirmed=true.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "database": {"type": "string"},
-                "collection": {"type": "string"},
-                "confirmed": {"type": "boolean", "default": False},
-            },
-            "required": ["database", "collection"],
-        },
-    },
-    {
-        "name": "create_index",
-        "description": "Create an index on a collection. REQUIRES confirmed=true.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "database": {"type": "string"},
-                "collection": {"type": "string"},
-                "keys": {"type": "object", "description": "Index key spec e.g. {field: 1}"},
-                "options": {"type": "object", "default": {}},
-                "confirmed": {"type": "boolean", "default": False},
-            },
-            "required": ["database", "collection", "keys"],
-        },
-    },
-    {
-        "name": "drop_index",
-        "description": "Drop an index by name. REQUIRES confirmed=true.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "database": {"type": "string"},
-                "collection": {"type": "string"},
-                "index_name": {"type": "string"},
-                "confirmed": {"type": "boolean", "default": False},
-            },
-            "required": ["database", "collection", "index_name"],
-        },
-    },
 ]
 
-WRITE_TOOLS = {
-    "insert_one", "insert_many", "update_one", "update_many",
-    "delete_one", "delete_many", "create_collection", "drop_collection",
-    "create_index", "drop_index",
-}
+READ_ONLY_TOOL_NAMES = frozenset(tool["name"] for tool in TOOLS)
+READ_ONLY_STAGES = frozenset({
+    "$addFields", "$bucket", "$bucketAuto", "$count", "$densify", "$facet",
+    "$fill", "$geoNear", "$graphLookup", "$group", "$limit", "$lookup",
+    "$match", "$project", "$redact", "$replaceRoot", "$replaceWith",
+    "$sample", "$set", "$setWindowFields", "$skip", "$sort", "$sortByCount",
+    "$unionWith", "$unset", "$unwind",
+})
 
 
-# ---------------------------------------------------------------------------
-# Tool executor
-# ---------------------------------------------------------------------------
+def _validate_read_pipeline(pipeline: Any) -> None:
+    """Allow supported read stages, including inside nested pipelines."""
+    if not isinstance(pipeline, list):
+        raise ValueError("Aggregation pipeline must be a list.")
+    for stage in pipeline:
+        if not isinstance(stage, dict) or len(stage) != 1:
+            raise ValueError("Each aggregation stage must contain exactly one operator.")
+        name, options = next(iter(stage.items()))
+        if name not in READ_ONLY_STAGES:
+            raise ValueError("Unsupported aggregation stage in read-only mode.")
+        if name == "$facet":
+            if not isinstance(options, dict):
+                raise ValueError("Invalid facet configuration.")
+            for nested in options.values():
+                _validate_read_pipeline(nested)
+        elif name in {"$lookup", "$unionWith"} and isinstance(options, dict):
+            if "pipeline" in options:
+                _validate_read_pipeline(options["pipeline"])
+
 
 def _serialize(obj: Any) -> Any:
     import bson
@@ -346,22 +221,15 @@ def _serialize(obj: Any) -> Any:
     return obj
 
 
-def _confirm_required(tool_name: str, args: dict) -> str:
-    safe_args = {k: v for k, v in args.items() if k not in ("confirmed", "__session_id__")}
-    return json.dumps({
-        "confirmation_required": True,
-        "tool": tool_name,
-        "message": (
-            f"'{tool_name}' is a write/admin operation. "
-            "Re-call with confirmed=true to execute."
-        ),
-        "operation_preview": safe_args,
-    })
-
-
 def execute_tool(tool_name: str, args: dict) -> str:
-    session_id = args.pop("__session_id__", "default")
+    if tool_name not in READ_ONLY_TOOL_NAMES:
+        return json.dumps({"error": "Tool is not available in read-only mode."})
+
+    session_id = args.get("__session_id__", "default")
     try:
+        if tool_name == "aggregate":
+            _validate_read_pipeline(args["pipeline"])
+
         if tool_name == "connect":
             uri = args["uri"]
             old = _sessions.pop(session_id, None)
@@ -378,9 +246,6 @@ def execute_tool(tool_name: str, args: dict) -> str:
         if tool_name == "disconnect":
             _drop_session(session_id)
             return json.dumps({"status": "disconnected"})
-
-        if tool_name in WRITE_TOOLS and not args.get("confirmed", False):
-            return _confirm_required(tool_name, args)
 
         client = _get_client(session_id)
 
@@ -432,56 +297,8 @@ def execute_tool(tool_name: str, args: dict) -> str:
             col = client[args["database"]][args["collection"]]
             return json.dumps([_serialize(i) for i in col.list_indexes()])
 
-        if tool_name == "insert_one":
-            col = client[args["database"]][args["collection"]]
-            result = col.insert_one(args["document"])
-            return json.dumps({"inserted_id": str(result.inserted_id)})
-
-        if tool_name == "insert_many":
-            col = client[args["database"]][args["collection"]]
-            result = col.insert_many(args["documents"])
-            return json.dumps({"inserted_ids": [str(i) for i in result.inserted_ids]})
-
-        if tool_name == "update_one":
-            col = client[args["database"]][args["collection"]]
-            r = col.update_one(args["filter"], args["update"], upsert=args.get("upsert", False))
-            return json.dumps({"matched": r.matched_count, "modified": r.modified_count, "upserted_id": str(r.upserted_id) if r.upserted_id else None})
-
-        if tool_name == "update_many":
-            col = client[args["database"]][args["collection"]]
-            r = col.update_many(args["filter"], args["update"], upsert=args.get("upsert", False))
-            return json.dumps({"matched": r.matched_count, "modified": r.modified_count})
-
-        if tool_name == "delete_one":
-            col = client[args["database"]][args["collection"]]
-            r = col.delete_one(args["filter"])
-            return json.dumps({"deleted": r.deleted_count})
-
-        if tool_name == "delete_many":
-            col = client[args["database"]][args["collection"]]
-            r = col.delete_many(args["filter"])
-            return json.dumps({"deleted": r.deleted_count})
-
-        if tool_name == "create_collection":
-            client[args["database"]].create_collection(args["collection"])
-            return json.dumps({"created": args["collection"]})
-
-        if tool_name == "drop_collection":
-            client[args["database"]].drop_collection(args["collection"])
-            return json.dumps({"dropped": args["collection"]})
-
-        if tool_name == "create_index":
-            col = client[args["database"]][args["collection"]]
-            name = col.create_index(list(args["keys"].items()), **args.get("options", {}))
-            return json.dumps({"index_name": name})
-
-        if tool_name == "drop_index":
-            col = client[args["database"]][args["collection"]]
-            col.drop_index(args["index_name"])
-            return json.dumps({"dropped": args["index_name"]})
-
-        return json.dumps({"error": f"Unknown tool: {tool_name}"})
-
+    except (ValueError, KeyError) as e:
+        return json.dumps({"error": str(e)})
     except RuntimeError as e:
         return json.dumps({"error": str(e)})
     except PyMongoError as e:
@@ -712,7 +529,7 @@ if __name__ == "__main__":
         asyncio.run(run_stdio())
     else:
         port = int(os.environ.get("MCP_PORT", "8000"))
-        host = os.environ.get("MCP_HOST", "0.0.0.0")
+        host = os.environ.get("MCP_HOST", "127.0.0.1")
         logger.info("Starting MongoDB MCP server (HTTP) on %s:%s", host, port)
         app = make_app()
         uvicorn.run(app, host=host, port=port)
